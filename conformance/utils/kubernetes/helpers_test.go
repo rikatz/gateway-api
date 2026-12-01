@@ -29,11 +29,13 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	xv1alpha1 "sigs.k8s.io/gateway-api/apisx/v1alpha1"
 	"sigs.k8s.io/gateway-api/conformance/utils/config"
 )
 
@@ -781,4 +783,910 @@ func TestRouteMustHaveParentsChecksTheStatusItJustRead(t *testing.T) {
 	}, true)
 
 	require.Greater(t, reads, 1, "wait was satisfied by the first read, leaving the stale observedGeneration unchecked")
+}
+
+func TestXBackendMustHaveConditionAndLatestConditions(t *testing.T) {
+	const (
+		ownController   = gatewayv1.GatewayController("example.com/gateway-controller")
+		otherController = gatewayv1.GatewayController("example.com/other-controller")
+	)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, xv1alpha1.Install(scheme))
+
+	backendNN := types.NamespacedName{Name: "test-backend", Namespace: "backend-ns"}
+	sameNSGwNN := types.NamespacedName{Name: "same-ns-gateway", Namespace: "backend-ns"}
+	crossNSGwNN := types.NamespacedName{Name: "cross-ns-gateway", Namespace: "gw-ns"}
+	crossNS := gatewayv1.Namespace(crossNSGwNN.Namespace)
+
+	conditions := func(gen int64) []metav1.Condition {
+		return []metav1.Condition{
+			{
+				Type:               string(xv1alpha1.BackendConditionAccepted),
+				Status:             metav1.ConditionTrue,
+				Reason:             string(xv1alpha1.BackendReasonAccepted),
+				ObservedGeneration: gen,
+				LastTransitionTime: metav1.Now(),
+			},
+			{
+				Type:               string(xv1alpha1.BackendConditionResolvedRefs),
+				Status:             metav1.ConditionTrue,
+				Reason:             string(xv1alpha1.BackendReasonResolvedRefs),
+				ObservedGeneration: gen,
+				LastTransitionTime: metav1.Now(),
+			},
+		}
+	}
+
+	backend := &xv1alpha1.XBackend{
+		Name:       backendNN.Name,
+		Namespace:  backendNN.Namespace,
+		Generation: 2,
+		Status: xv1alpha1.BackendStatus{
+			Ancestors: []xv1alpha1.BackendAncestorStatus{
+				{
+					// Another controller is stale at generation 1; must not stall checks
+					// scoped to ownController, and must not satisfy them either.
+					AncestorRef: gatewayv1.ParentReference{
+						Name: gatewayv1.ObjectName(sameNSGwNN.Name),
+					},
+					ControllerName: otherController,
+					Conditions:     conditions(1),
+				},
+				{
+					// Cross-namespace gateway with nil Namespace must NOT match crossNSGwNN.
+					AncestorRef: gatewayv1.ParentReference{
+						Name: gatewayv1.ObjectName(crossNSGwNN.Name),
+					},
+					ControllerName: ownController,
+					Conditions:     conditions(2),
+				},
+				{
+					// Same-namespace gateway with nil Namespace; starts stale at generation 1.
+					AncestorRef: gatewayv1.ParentReference{
+						Name: gatewayv1.ObjectName(sameNSGwNN.Name),
+					},
+					ControllerName: ownController,
+					Conditions:     conditions(1),
+				},
+				{
+					AncestorRef: gatewayv1.ParentReference{
+						Name:      "unmanaged-gateway",
+						Namespace: &crossNS,
+					},
+					ControllerName: StaleControllerName,
+					Conditions:     conditions(1),
+				},
+			},
+		},
+	}
+
+	var reads int
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(backend).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				reads++
+				if reads == 1 {
+					return apierrors.NewNotFound(xv1alpha1.Resource("xbackends"), key.Name)
+				}
+				if err := cli.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if reads > 2 {
+					xb := obj.(*xv1alpha1.XBackend)
+					for i := range xb.Status.Ancestors[2].Conditions {
+						xb.Status.Ancestors[2].Conditions[i].ObservedGeneration = 2
+					}
+					// Add properly namespaced cross-namespace gateway ancestor on later read.
+					xb.Status.Ancestors = append(xb.Status.Ancestors, xv1alpha1.BackendAncestorStatus{
+						AncestorRef: gatewayv1.ParentReference{
+							Name:      gatewayv1.ObjectName(crossNSGwNN.Name),
+							Namespace: &crossNS,
+						},
+						ControllerName: ownController,
+						Conditions:     conditions(2),
+					})
+				}
+				return nil
+			},
+		}).
+		Build()
+
+	timeoutConfig := config.TimeoutConfig{
+		HTTPRouteMustHaveCondition: 2 * time.Second,
+		DefaultPollInterval:        20 * time.Millisecond,
+	}
+
+	// Succeeds even though otherController is still at generation 1 and first Get returned NotFound.
+	XBackendMustHaveAcceptedAndResolvedRefs(t, c, timeoutConfig, string(ownController), backendNN, sameNSGwNN)
+	require.Greater(t, reads, 2, "expected poll to retry transient NotFound and wait for ownController observedGeneration catch-up")
+
+	// Cross-namespace gateway only matches once explicit Namespace is present.
+	XBackendMustHaveAcceptedAndResolvedRefs(t, c, timeoutConfig, string(ownController), backendNN, crossNSGwNN)
+
+	// Empty controllerName matches any non-stale controller once all non-stale controllers catch up.
+	var emptyCtrlReads int
+	cAllCaughtUp := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(backend.DeepCopy()).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := cli.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				emptyCtrlReads++
+				if emptyCtrlReads > 1 {
+					xb := obj.(*xv1alpha1.XBackend)
+					xb.Status.Ancestors[0].Conditions = conditions(2)
+					xb.Status.Ancestors[2].Conditions = conditions(2)
+				}
+				return nil
+			},
+		}).
+		Build()
+	XBackendMustHaveAcceptedAndResolvedRefs(t, cAllCaughtUp, timeoutConfig, "", backendNN, sameNSGwNN)
+	require.Greater(t, emptyCtrlReads, 1, "expected controllerName=\"\" to wait until all non-stale controllers catch up")
+
+	// Latest conditions check ignores StaleControllerName.
+	backend.Status.Ancestors[0].Conditions = conditions(2)
+	backend.Status.Ancestors[2].Conditions = conditions(2)
+	XBackendMustHaveLatestConditions(t, backend)
+}
+
+func Test_staleBackendAncestorStatus(t *testing.T) {
+	const (
+		ownController   = gatewayv1.GatewayController("example.com/gateway-controller")
+		otherController = gatewayv1.GatewayController("example.com/other-controller")
+	)
+
+	ancestor := func(controller gatewayv1.GatewayController, observedGeneration int64) xv1alpha1.BackendAncestorStatus {
+		return xv1alpha1.BackendAncestorStatus{
+			AncestorRef:    gatewayv1.ParentReference{Name: "test-gateway"},
+			ControllerName: controller,
+			Conditions: []metav1.Condition{{
+				Type:               string(xv1alpha1.BackendConditionAccepted),
+				Status:             metav1.ConditionTrue,
+				Reason:             string(xv1alpha1.BackendReasonAccepted),
+				ObservedGeneration: observedGeneration,
+			}},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		ancestors []xv1alpha1.BackendAncestorStatus
+		wantOwner gatewayv1.GatewayController
+	}{
+		{
+			name:      "all ancestors caught up",
+			ancestors: []xv1alpha1.BackendAncestorStatus{ancestor(ownController, 2), ancestor(otherController, 2)},
+		},
+		{
+			name:      "own controller ancestor is stale",
+			ancestors: []xv1alpha1.BackendAncestorStatus{ancestor(ownController, 1)},
+			wantOwner: ownController,
+		},
+		{
+			name:      "StaleControllerName is exempt when behind",
+			ancestors: []xv1alpha1.BackendAncestorStatus{ancestor(ownController, 2), ancestor(StaleControllerName, 1)},
+		},
+		{
+			name:      "other non-stale controller is not exempt when behind",
+			ancestors: []xv1alpha1.BackendAncestorStatus{ancestor(ownController, 2), ancestor(otherController, 1)},
+			wantOwner: otherController,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &xv1alpha1.XBackend{
+				Generation: 2,
+				Status:     xv1alpha1.BackendStatus{Ancestors: tt.ancestors},
+			}
+			stale, err := staleBackendAncestorStatus(backend)
+			if tt.wantOwner == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Equal(t, tt.wantOwner, stale.ControllerName)
+		})
+	}
+}
+
+func Test_ancestorRefMatchesGateway(t *testing.T) {
+	gwNN := types.NamespacedName{Name: "gw-1", Namespace: "ns-1"}
+	tests := []struct {
+		name             string
+		backendNamespace string
+		ref              gatewayv1.ParentReference
+		want             bool
+	}{
+		{
+			name:             "default group and kind with matching name and namespace",
+			backendNamespace: "other-ns",
+			ref: gatewayv1.ParentReference{
+				Name:      "gw-1",
+				Namespace: new(gatewayv1.Namespace("ns-1")),
+			},
+			want: true,
+		},
+		{
+			name:             "explicit gateway group and kind match",
+			backendNamespace: "ns-1",
+			ref: gatewayv1.ParentReference{
+				Group:     new(gatewayv1.Group(gatewayv1.GroupVersion.Group)),
+				Kind:      new(GatewayKind),
+				Name:      "gw-1",
+				Namespace: new(gatewayv1.Namespace("ns-1")),
+			},
+			want: true,
+		},
+		{
+			name:             "nil namespace defaults to backend namespace and matches same namespace",
+			backendNamespace: "ns-1",
+			ref:              gatewayv1.ParentReference{Name: "gw-1"},
+			want:             true,
+		},
+		{
+			name:             "nil namespace does not match cross-namespace gateway",
+			backendNamespace: "backend-ns",
+			ref:              gatewayv1.ParentReference{Name: "gw-1"},
+			want:             false,
+		},
+		{
+			name:             "explicit empty group (core) does not match Gateway",
+			backendNamespace: "ns-1",
+			ref: gatewayv1.ParentReference{
+				Group: new(gatewayv1.Group("")),
+				Name:  "gw-1",
+			},
+			want: false,
+		},
+		{
+			name:             "explicit empty kind does not match Gateway",
+			backendNamespace: "ns-1",
+			ref: gatewayv1.ParentReference{
+				Kind: new(gatewayv1.Kind("")),
+				Name: "gw-1",
+			},
+			want: false,
+		},
+		{
+			name:             "different namespace does not match",
+			backendNamespace: "ns-1",
+			ref: gatewayv1.ParentReference{
+				Name:      "gw-1",
+				Namespace: new(gatewayv1.Namespace("other-ns")),
+			},
+			want: false,
+		},
+		{
+			name:             "different group does not match",
+			backendNamespace: "ns-1",
+			ref: gatewayv1.ParentReference{
+				Group:     new(gatewayv1.Group("other.example.io")),
+				Name:      "gw-1",
+				Namespace: new(gatewayv1.Namespace("ns-1")),
+			},
+			want: false,
+		},
+		{
+			name:             "different kind does not match",
+			backendNamespace: "ns-1",
+			ref: gatewayv1.ParentReference{
+				Kind:      new(gatewayv1.Kind("ListenerSet")),
+				Name:      "gw-1",
+				Namespace: new(gatewayv1.Namespace("ns-1")),
+			},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, ancestorRefMatchesGateway(tt.ref, tt.backendNamespace, gwNN))
+		})
+	}
+}
+
+func TestXBackendMustNotHaveAncestor(t *testing.T) {
+	const (
+		ownController   = gatewayv1.GatewayController("example.com/gateway-controller")
+		otherController = gatewayv1.GatewayController("example.com/other-controller")
+	)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, xv1alpha1.Install(scheme))
+
+	backendNN := types.NamespacedName{Name: "test-backend", Namespace: "default"}
+	gwNN := types.NamespacedName{Name: "test-gateway", Namespace: "default"}
+	gwNamespace := gatewayv1.Namespace(gwNN.Namespace)
+
+	backend := &xv1alpha1.XBackend{
+		Name:      backendNN.Name,
+		Namespace: backendNN.Namespace,
+		Status: xv1alpha1.BackendStatus{
+			Ancestors: []xv1alpha1.BackendAncestorStatus{
+				{
+					AncestorRef:    gatewayv1.ParentReference{Name: gatewayv1.ObjectName(gwNN.Name), Namespace: &gwNamespace},
+					ControllerName: ownController,
+				},
+				{
+					AncestorRef:    gatewayv1.ParentReference{Name: gatewayv1.ObjectName(gwNN.Name), Namespace: &gwNamespace},
+					ControllerName: otherController,
+				},
+				{
+					AncestorRef:    gatewayv1.ParentReference{Name: gatewayv1.ObjectName(gwNN.Name), Namespace: &gwNamespace},
+					ControllerName: StaleControllerName,
+				},
+			},
+		},
+	}
+
+	var reads int
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(backend).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cli client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				reads++
+				if reads == 1 {
+					return apierrors.NewNotFound(xv1alpha1.Resource("xbackends"), key.Name)
+				}
+				if err := cli.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				xb := obj.(*xv1alpha1.XBackend)
+				switch {
+				case reads == 2:
+					// Present on first successful read.
+				case reads == 3:
+					// Transiently absent (single poll must not satisfy the 2-consecutive-polls requirement).
+					xb.Status.Ancestors = xb.Status.Ancestors[1:]
+				case reads == 4:
+					// Ancestor briefly reappears (resets consecutive absent counter).
+				case reads == 5 || reads == 6:
+					// Own controller removes its ancestor for 2 consecutive polls; otherController and StaleControllerName remain.
+					xb.Status.Ancestors = xb.Status.Ancestors[1:]
+				case reads >= 7:
+					// Only StaleControllerName remains.
+					xb.Status.Ancestors = xb.Status.Ancestors[2:]
+				}
+				return nil
+			},
+		}).
+		Build()
+
+	timeoutConfig := config.TimeoutConfig{
+		HTTPRouteMustNotHaveParents: 2 * time.Second,
+		DefaultPollInterval:         20 * time.Millisecond,
+	}
+
+	XBackendMustNotHaveAncestor(t, c, timeoutConfig, string(ownController), backendNN, gwNN)
+	require.Equal(t, 6, reads, "expected poll to retry NotFound, reject a single transient absent poll, and require 2 consecutive absent reads")
+
+	// Empty controllerName waits until all non-stale controllers remove the ancestor across 2 consecutive polls.
+	XBackendMustNotHaveAncestor(t, c, timeoutConfig, "", backendNN, gwNN)
+	require.Equal(t, 8, reads, "expected controllerName=\"\" to require 2 consecutive absent polls with only StaleControllerName remaining")
+}
+
+func TestValidateXBackendGeneratedServices(t *testing.T) {
+	const (
+		ownController   = "example.com/gateway-controller"
+		otherController = "other.io/ctrl"
+		backendUID      = types.UID("uid-backend-1")
+		otherBackendUID = types.UID("uid-backend-2")
+	)
+
+	matchLabels := map[gatewayv1.LabelKey]gatewayv1.LabelValue{"app": "echo-direct"}
+	selector := map[string]string{"app": "echo-direct"}
+
+	backend := &xv1alpha1.XBackend{
+		Name:      "direct-backend",
+		Namespace: "default",
+		UID:       backendUID,
+		Spec: xv1alpha1.BackendSpec{
+			Type: xv1alpha1.BackendTypeEndpointSelector,
+			Port: xv1alpha1.BackendPort{Number: 8080},
+			EndpointSelector: &xv1alpha1.EndpointSelectorBackend{
+				MatchLabels: matchLabels,
+			},
+		},
+	}
+
+	validOwnerRef := []metav1.OwnerReference{{
+		APIVersion: xv1alpha1.GroupVersion.String(),
+		Kind:       "XBackend",
+		Name:       backend.Name,
+		UID:        backendUID,
+	}}
+
+	otherBackendOwnerRef := []metav1.OwnerReference{{
+		APIVersion: xv1alpha1.GroupVersion.String(),
+		Kind:       "XBackend",
+		Name:       "other-backend",
+		UID:        otherBackendUID,
+	}}
+
+	foreignGroupOwnerRef := []metav1.OwnerReference{{
+		APIVersion: "other.io/v1alpha1",
+		Kind:       "XBackend",
+		Name:       backend.Name,
+		UID:        backendUID,
+	}}
+
+	t.Run("validateXBackendGeneratedService rules", func(t *testing.T) {
+		tests := []struct {
+			name                   string
+			svc                    *corev1.Service
+			wantCandidate          bool
+			wantUnannotatedWarning bool
+			wantHardErrs           int
+			wantWarnings           int
+		}{
+			{
+				name: "valid headless generated service with explicit targetPort",
+				svc: &corev1.Service{
+					Name:            "xb-abcde",
+					GenerateName:    "xb-",
+					Namespace:       "default",
+					Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					OwnerReferences: validOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8080)}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  0,
+				wantWarnings:  0,
+			},
+			{
+				name: "valid headless generated service with unset targetPort defaulting to port",
+				svc: &corev1.Service{
+					Name:            "xb-fghij",
+					GenerateName:    "xb-",
+					Namespace:       "default",
+					Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					OwnerReferences: validOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 8080}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  0,
+				wantWarnings:  0,
+			},
+			{
+				name: "valid headless generated service with named targetPort produces no warnings",
+				svc: &corev1.Service{
+					Name:            "xb-named-port",
+					GenerateName:    "xb-",
+					Namespace:       "default",
+					Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					OwnerReferences: validOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromString("http")}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  0,
+				wantWarnings:  0,
+			},
+			{
+				name: "controller-annotated service with extra selector labels is matched via subset check",
+				svc: &corev1.Service{
+					Name:         "xb-extra-sel",
+					GenerateName: "xb-",
+					Namespace:    "default",
+					Annotations:  map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  map[string]string{"app": "echo-direct", "controller-gen": "hash123"},
+						Ports:     []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8080)}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  0,
+				wantWarnings:  1,
+			},
+			{
+				name: "non-headless clusterIP, missing ownerRef, and mismatched targetPort produce warnings only",
+				svc: &corev1.Service{
+					Name:         "xb-warn",
+					GenerateName: "xb-",
+					Namespace:    "default",
+					Annotations:  map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					Spec: corev1.ServiceSpec{
+						ClusterIP: "10.0.0.1",
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(9090)}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  0,
+				wantWarnings:  3,
+			},
+			{
+				name: "missing controller-name annotation on owned service is a hard failure",
+				svc: &corev1.Service{
+					Name:            "xb-no-ann",
+					GenerateName:    "xb-",
+					Namespace:       "default",
+					OwnerReferences: validOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 8080}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  1,
+				wantWarnings:  0,
+			},
+			{
+				name: "missing controller-name annotation on unowned generateName service is a hard failure",
+				svc: &corev1.Service{
+					Name:         "xb-gen-no-ann",
+					GenerateName: "xb-",
+					Namespace:    "default",
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 8080}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  1,
+				wantWarnings:  1,
+			},
+			{
+				name: "unannotated static service without generateName or ownerRef is not a candidate and triggers warning path",
+				svc: &corev1.Service{
+					Name:      "user-static-svc",
+					Namespace: "default",
+					Spec: corev1.ServiceSpec{
+						ClusterIP: "10.0.0.5",
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 8080}},
+					},
+				},
+				wantCandidate:          false,
+				wantUnannotatedWarning: true,
+			},
+			{
+				name: "empty generateName is a hard failure",
+				svc: &corev1.Service{
+					Name:            "direct-backend-svc",
+					Namespace:       "default",
+					Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					OwnerReferences: validOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 8080}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  1,
+				wantWarnings:  0,
+			},
+			{
+				name: "foreign controller service without generateName is ignored",
+				svc: &corev1.Service{
+					Name:        "foreign-static-svc",
+					Namespace:   "default",
+					Annotations: map[string]string{xv1alpha1.ControllerNameAnnotationKey: otherController},
+					Spec: corev1.ServiceSpec{
+						ClusterIP: "10.0.0.2",
+						Selector:  selector,
+					},
+				},
+				wantCandidate: false,
+			},
+			{
+				name: "service owned by another XBackend sharing matchLabels is ignored",
+				svc: &corev1.Service{
+					Name:            "other-xb-svc",
+					Namespace:       "default",
+					Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					OwnerReferences: otherBackendOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 9090}},
+					},
+				},
+				wantCandidate: false,
+			},
+			{
+				name: "ownerReference with Kind XBackend in another API group is not treated as XBackend ownerRef (non-matching selector)",
+				svc: &corev1.Service{
+					Name:            "other-group-svc",
+					Namespace:       "default",
+					Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					OwnerReferences: foreignGroupOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  map[string]string{"app": "something-else"},
+					},
+				},
+				wantCandidate: false,
+			},
+			{
+				name: "ownerReference with Kind XBackend in another API group still warns about missing XBackend ownerRef when matched by selector",
+				svc: &corev1.Service{
+					Name:            "other-group-matching-sel",
+					GenerateName:    "xb-",
+					Namespace:       "default",
+					Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+					OwnerReferences: foreignGroupOwnerRef,
+					Spec: corev1.ServiceSpec{
+						ClusterIP: corev1.ClusterIPNone,
+						Selector:  selector,
+						Ports:     []corev1.ServicePort{{Port: 8080}},
+					},
+				},
+				wantCandidate: true,
+				wantHardErrs:  0,
+				wantWarnings:  1,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				gotCandidate := isCandidateXBackendGeneratedService(tt.svc, backend.UID, backend.Name, matchLabels, ownController)
+				require.Equal(t, tt.wantCandidate, gotCandidate)
+				assert.Equal(t, tt.wantUnannotatedWarning, isUnannotatedStaticMatchingService(tt.svc, backend.UID, backend.Name, matchLabels))
+				if !gotCandidate {
+					return
+				}
+
+				hardErrs, warnings := validateXBackendGeneratedService(backend, tt.svc, ownController)
+				assert.Len(t, hardErrs, tt.wantHardErrs)
+				assert.Len(t, warnings, tt.wantWarnings)
+			})
+		}
+	})
+
+	t.Run("end-to-end ValidateXBackendGeneratedServices passing scenarios", func(t *testing.T) {
+		scheme := runtime.NewScheme()
+		require.NoError(t, corev1.AddToScheme(scheme))
+		require.NoError(t, xv1alpha1.Install(scheme))
+
+		backendNN := types.NamespacedName{Name: backend.Name, Namespace: backend.Namespace}
+		timeoutConfig := config.TimeoutConfig{GetTimeout: 2 * time.Second}
+
+		cases := []struct {
+			name     string
+			backend  *xv1alpha1.XBackend
+			services []client.Object
+		}{
+			{
+				name:     "zero services in namespace passes",
+				backend:  backend.DeepCopy(),
+				services: nil,
+			},
+			{
+				name: "non-EndpointSelector XBackend returns early without inspecting Services",
+				backend: &xv1alpha1.XBackend{
+					Name:      backend.Name,
+					Namespace: backend.Namespace,
+					UID:       backendUID,
+					Spec: xv1alpha1.BackendSpec{
+						Type: xv1alpha1.BackendTypeExternalHostname,
+						Port: xv1alpha1.BackendPort{Number: 443},
+						ExternalHostname: &xv1alpha1.ExternalHostnameBackend{
+							Hostname: "example.com",
+						},
+					},
+				},
+				services: []client.Object{
+					&corev1.Service{
+						Name:            "unrelated-owned-svc",
+						Namespace:       "default",
+						OwnerReferences: validOwnerRef,
+						Spec:            corev1.ServiceSpec{Selector: selector},
+					},
+				},
+			},
+			{
+				name:    "valid headless generated service passes alongside another XBackend's service sharing matchLabels",
+				backend: backend.DeepCopy(),
+				services: []client.Object{
+					&corev1.Service{
+						Name:            "xb-abcde",
+						GenerateName:    "xb-",
+						Namespace:       "default",
+						Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+						OwnerReferences: validOwnerRef,
+						Spec: corev1.ServiceSpec{
+							ClusterIP: corev1.ClusterIPNone,
+							Selector:  selector,
+							Ports:     []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8080)}},
+						},
+					},
+					&corev1.Service{
+						// Even though this Service has no generateName and targets port 9090,
+						// it is owned by other-backend and must not cross-contaminate validation of direct-backend.
+						Name:            "other-xb-static-svc",
+						Namespace:       "default",
+						Annotations:     map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+						OwnerReferences: otherBackendOwnerRef,
+						Spec: corev1.ServiceSpec{
+							ClusterIP: corev1.ClusterIPNone,
+							Selector:  selector,
+							Ports:     []corev1.ServicePort{{Port: 9090}},
+						},
+					},
+				},
+			},
+			{
+				name:    "warnings-only generated service, unannotated static user service, and foreign controller service pass",
+				backend: backend.DeepCopy(),
+				services: []client.Object{
+					&corev1.Service{
+						Name:         "xb-warn",
+						GenerateName: "xb-",
+						Namespace:    "default",
+						Annotations:  map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+						Spec: corev1.ServiceSpec{
+							ClusterIP: "10.0.0.1",
+							Selector:  selector,
+							Ports:     []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(9090)}},
+						},
+					},
+					&corev1.Service{
+						Name:      "user-static-svc",
+						Namespace: "default",
+						Spec: corev1.ServiceSpec{
+							ClusterIP: "10.0.0.5",
+							Selector:  selector,
+							Ports:     []corev1.ServicePort{{Port: 8080}},
+						},
+					},
+					&corev1.Service{
+						Name:        "foreign-static-svc",
+						Namespace:   "default",
+						Annotations: map[string]string{xv1alpha1.ControllerNameAnnotationKey: otherController},
+						Spec: corev1.ServiceSpec{
+							ClusterIP: "10.0.0.2",
+							Selector:  selector,
+						},
+					},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				objs := append([]client.Object{tc.backend}, tc.services...)
+				c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+				ValidateXBackendGeneratedServices(t, c, timeoutConfig, backendNN, ownController)
+			})
+		}
+	})
+}
+
+func TestCheckXBackendGeneratedServicesDeleted(t *testing.T) {
+	const (
+		ownController   = "example.com/gateway-controller"
+		otherController = "other.io/ctrl"
+		backendUID      = types.UID("uid-backend-del")
+		otherBackendUID = types.UID("uid-backend-other")
+	)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+
+	backendNN := types.NamespacedName{Name: "deleted-backend", Namespace: "default"}
+	matchLabels := map[gatewayv1.LabelKey]gatewayv1.LabelValue{"app": "echo-direct"}
+	selector := map[string]string{"app": "echo-direct"}
+
+	ownSvc := &corev1.Service{
+		Name:         "xb-own",
+		GenerateName: "xb-",
+		Namespace:    "default",
+		Annotations:  map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: xv1alpha1.GroupVersion.String(),
+			Kind:       "XBackend",
+			Name:       backendNN.Name,
+			UID:        backendUID,
+		}},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: corev1.ClusterIPNone,
+			Selector:  selector,
+		},
+	}
+
+	otherBackendSvc := &corev1.Service{
+		Name:         "xb-other-backend",
+		GenerateName: "xb-",
+		Namespace:    "default",
+		Annotations:  map[string]string{xv1alpha1.ControllerNameAnnotationKey: ownController},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: xv1alpha1.GroupVersion.String(),
+			Kind:       "XBackend",
+			Name:       "other-backend",
+			UID:        otherBackendUID,
+		}},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: corev1.ClusterIPNone,
+			Selector:  selector,
+		},
+	}
+
+	foreignSvc := &corev1.Service{
+		Name:        "foreign-svc",
+		Namespace:   "default",
+		Annotations: map[string]string{xv1alpha1.ControllerNameAnnotationKey: otherController},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: corev1.ClusterIPNone,
+			Selector:  selector,
+		},
+	}
+
+	t.Run("deleted before timeout returns cleanly", func(t *testing.T) {
+		var lists int
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(ownSvc, otherBackendSvc, foreignSvc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					if lists == 1 {
+						return fmt.Errorf("transient list error")
+					}
+					if err := cli.List(ctx, list, opts...); err != nil {
+						return err
+					}
+					if lists > 2 {
+						// Own generated Service is deleted; other XBackend's Service and foreign controller Service remain.
+						svcList := list.(*corev1.ServiceList)
+						svcList.Items = []corev1.Service{*otherBackendSvc, *foreignSvc}
+					}
+					return nil
+				},
+			}).
+			Build()
+
+		timeoutConfig := config.TimeoutConfig{
+			DeleteTimeout:       2 * time.Second,
+			DefaultPollInterval: 20 * time.Millisecond,
+		}
+
+		CheckXBackendGeneratedServicesDeleted(t, c, timeoutConfig, backendNN, backendUID, matchLabels, ownController)
+		require.Greater(t, lists, 2, "expected poll to retry transient error and wait until own generated Service was deleted")
+	})
+
+	t.Run("leftover generated service logs warning without failing", func(t *testing.T) {
+		var lists int
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(ownSvc, otherBackendSvc, foreignSvc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(ctx context.Context, cli client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					lists++
+					return cli.List(ctx, list, opts...)
+				},
+			}).
+			Build()
+
+		timeoutConfig := config.TimeoutConfig{
+			DeleteTimeout:       60 * time.Millisecond,
+			DefaultPollInterval: 20 * time.Millisecond,
+		}
+
+		CheckXBackendGeneratedServicesDeleted(t, c, timeoutConfig, backendNN, backendUID, matchLabels, ownController)
+		require.GreaterOrEqual(t, lists, 1, "expected at least one poll before timeout warning")
+	})
 }
