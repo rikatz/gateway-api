@@ -1,0 +1,116 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-mirror-primary
+  namespace: gateway-conformance-infra
+  labels:
+    app: xbackend-mirror-primary
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: xbackend-mirror-primary
+  template:
+    metadata:
+      labels:
+        app: xbackend-mirror-primary
+    spec:
+      containers:
+        - name: xbackend-mirror-primary
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-mirror-target
+  namespace: gateway-conformance-infra
+  labels:
+    app: xbackend-mirror-target
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: xbackend-mirror-target
+  template:
+    metadata:
+      labels:
+        app: xbackend-mirror-target
+    spec:
+      containers:
+        - name: xbackend-mirror-target
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: gateway.networking.x-k8s.io/v1alpha1
+kind: XBackend
+metadata:
+  name: xbackend-mirror-primary
+  namespace: gateway-conformance-infra
+spec:
+  type: EndpointSelector
+  port:
+    number: 3000
+  endpointSelector:
+    matchLabels:
+      app: xbackend-mirror-primary
+---
+apiVersion: gateway.networking.x-k8s.io/v1alpha1
+kind: XBackend
+metadata:
+  name: xbackend-mirror-target
+  namespace: gateway-conformance-infra
+spec:
+  type: EndpointSelector
+  port:
+    number: 3000
+  endpointSelector:
+    matchLabels:
+      app: xbackend-mirror-target
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: xbackend-request-mirror
+  namespace: gateway-conformance-infra
+spec:
+  parentRefs:
+    - name: same-namespace
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /xbackend-mirror
+      filters:
+        - type: RequestMirror
+          requestMirror:
+            backendRef:
+              group: gateway.networking.x-k8s.io
+              kind: XBackend
+              name: xbackend-mirror-target
+      backendRefs:
+        - group: gateway.networking.x-k8s.io
+          kind: XBackend
+          name: xbackend-mirror-primary

@@ -1,0 +1,130 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-iso-good
+  namespace: gateway-conformance-infra
+  labels:
+    app: xbackend-iso-good
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: xbackend-iso-good
+  template:
+    metadata:
+      labels:
+        app: xbackend-iso-good
+    spec:
+      containers:
+        - name: xbackend-iso-good
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-iso-wrong
+  namespace: gateway-conformance-infra
+  labels:
+    app: xbackend-iso-wrong
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: xbackend-iso-wrong
+  template:
+    metadata:
+      labels:
+        app: xbackend-iso-wrong
+    spec:
+      containers:
+        - name: xbackend-iso-wrong
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xbackend-foreign-controller-svc
+  namespace: gateway-conformance-infra
+  annotations:
+    gateway.networking.x-k8s.io/controller-name: foreign-controller.example.io/test-controller
+spec:
+  clusterIP: None
+  selector:
+    app: xbackend-iso-wrong
+  ports:
+    - name: broken
+      protocol: TCP
+      port: 80
+      targetPort: 9999
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: xbackend-foreign-same-selector-svc
+  namespace: gateway-conformance-infra
+  annotations:
+    gateway.networking.x-k8s.io/controller-name: foreign-controller.example.io/test-controller
+spec:
+  clusterIP: None
+  selector:
+    app: xbackend-iso-good
+  ports:
+    - name: broken
+      protocol: TCP
+      port: 80
+      targetPort: 9999
+---
+apiVersion: gateway.networking.x-k8s.io/v1alpha1
+kind: XBackend
+metadata:
+  name: xbackend-iso-target
+  namespace: gateway-conformance-infra
+spec:
+  type: EndpointSelector
+  port:
+    number: 3000
+  endpointSelector:
+    matchLabels:
+      app: xbackend-iso-good
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: xbackend-service-isolation
+  namespace: gateway-conformance-infra
+spec:
+  parentRefs:
+    - name: same-namespace
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /xbackend-service-isolation
+      backendRefs:
+        - group: gateway.networking.x-k8s.io
+          kind: XBackend
+          name: xbackend-iso-target

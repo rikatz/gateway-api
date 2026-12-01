@@ -1,0 +1,190 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-match-tier-a
+  namespace: gateway-conformance-infra
+  labels:
+    app: xbackend-match-tier-a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: xbackend-match-tier-a
+  template:
+    metadata:
+      labels:
+        app: xbackend-match-tier-a
+        xbackend-match-group: multi
+        tier: a
+    spec:
+      containers:
+        - name: xbackend-match-tier-a
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-match-tier-b
+  namespace: gateway-conformance-infra
+  labels:
+    app: xbackend-match-tier-b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: xbackend-match-tier-b
+  template:
+    metadata:
+      labels:
+        app: xbackend-match-tier-b
+        xbackend-match-group: multi
+        tier: b
+    spec:
+      containers:
+        - name: xbackend-match-tier-b
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-dyn-a
+  namespace: gateway-conformance-infra
+  labels:
+    workload: xbackend-dyn-a
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      workload: xbackend-dyn-a
+  template:
+    metadata:
+      labels:
+        workload: xbackend-dyn-a
+        xbackend-dyn-pool: blue
+    spec:
+      containers:
+        - name: xbackend-dyn-a
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: xbackend-dyn-b
+  namespace: gateway-conformance-infra
+  labels:
+    workload: xbackend-dyn-b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      workload: xbackend-dyn-b
+  template:
+    metadata:
+      labels:
+        workload: xbackend-dyn-b
+        xbackend-dyn-pool: green
+    spec:
+      containers:
+        - name: xbackend-dyn-b
+          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          resources:
+            requests:
+              cpu: 10m
+---
+apiVersion: gateway.networking.x-k8s.io/v1alpha1
+kind: XBackend
+metadata:
+  name: xbackend-match-multi
+  namespace: gateway-conformance-infra
+spec:
+  type: EndpointSelector
+  port:
+    number: 3000
+  endpointSelector:
+    matchLabels:
+      xbackend-match-group: multi
+      tier: a
+---
+apiVersion: gateway.networking.x-k8s.io/v1alpha1
+kind: XBackend
+metadata:
+  name: xbackend-match-dynamic
+  namespace: gateway-conformance-infra
+spec:
+  type: EndpointSelector
+  port:
+    number: 3000
+  endpointSelector:
+    matchLabels:
+      xbackend-dyn-pool: blue
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: xbackend-matching-and-updates
+  namespace: gateway-conformance-infra
+spec:
+  parentRefs:
+    - name: same-namespace
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /xbackend-match-labels
+      backendRefs:
+        - group: gateway.networking.x-k8s.io
+          kind: XBackend
+          name: xbackend-match-multi
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /xbackend-match-dynamic
+      backendRefs:
+        - group: gateway.networking.x-k8s.io
+          kind: XBackend
+          name: xbackend-match-dynamic
