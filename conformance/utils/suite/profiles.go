@@ -75,6 +75,10 @@ const (
 // Conformance Profiles - Public Vars
 // -----------------------------------------------------------------------------
 
+// For the experimental Backend API, only BackendCoreFeatures and the
+// route-specific SupportBackendProtocolGRPC / SupportBackendProtocolTCP
+// extended features are currently included in conformance profiles while TLS,
+// ExternalHostname, MCP, and SessionPersistence conformance tests are pending.
 var (
 	// GatewayHTTPConformanceProfile is a ConformanceProfile that covers testing HTTP
 	// related functionality with Gateways.
@@ -89,6 +93,7 @@ var (
 			Insert(features.SetsToNamesSet(
 				features.GatewayExtendedFeatures,
 				features.HTTPRouteExtendedFeatures,
+				features.BackendCoreFeatures,
 				features.BackendTLSPolicyCoreFeatures,
 				features.BackendTLSPolicyExtendedFeatures,
 			).UnsortedList()...),
@@ -107,6 +112,7 @@ var (
 			Insert(features.SetsToNamesSet(
 				features.GatewayExtendedFeatures,
 				features.TLSRouteExtendedFeatures,
+				features.BackendCoreFeatures,
 				features.BackendTLSPolicyCoreFeatures,
 				features.BackendTLSPolicyExtendedFeatures,
 			).UnsortedList()...),
@@ -124,7 +130,8 @@ var (
 		ExtendedFeatures: features.SetsToNamesSet(
 			features.GatewayExtendedFeatures,
 			features.TCPRouteExtendedFeatures,
-		),
+			features.BackendCoreFeatures,
+		).Insert(features.SupportBackendProtocolTCP),
 	}
 
 	// GatewayUDPConformanceProfile is a ConformanceProfile that covers testing UDP
@@ -155,9 +162,11 @@ var (
 			Insert(features.SetsToNamesSet(
 				features.GatewayExtendedFeatures,
 				features.GRPCRouteExtendedFeatures,
+				features.BackendCoreFeatures,
 				features.BackendTLSPolicyCoreFeatures,
 				features.BackendTLSPolicyExtendedFeatures,
-			).UnsortedList()...),
+			).UnsortedList()...).
+			Insert(features.SupportBackendProtocolGRPC),
 	}
 
 	// MeshHTTPConformanceProfile is a ConformanceProfile that covers testing HTTP
