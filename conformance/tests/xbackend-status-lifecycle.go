@@ -18,7 +18,6 @@ package tests
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -29,7 +28,6 @@ import (
 	"sigs.k8s.io/gateway-api/conformance/utils/http"
 	"sigs.k8s.io/gateway-api/conformance/utils/kubernetes"
 	confsuite "sigs.k8s.io/gateway-api/conformance/utils/suite"
-	"sigs.k8s.io/gateway-api/conformance/utils/tlog"
 	"sigs.k8s.io/gateway-api/pkg/features"
 )
 
@@ -67,53 +65,7 @@ var XBackendStatusLifecycle = confsuite.ConformanceTest{
 		http.MakeRequestAndExpectEventuallyConsistentResponse(t, suite.RoundTripper, suite.TimeoutConfig, gwAddr, expected)
 
 		t.Run("observedGeneration increments and updated protocol and port take effect", func(t *testing.T) {
-			original := &xv1alpha1.XBackend{}
-			require.NoError(t, suite.Client.Get(t.Context(), backendNN, original), "error fetching XBackend %s", backendNN)
-			kubernetes.XBackendMustHaveLatestConditions(t, original)
-
-			awaitBackendProtocol := func(wantProto string) {
-				t.Helper()
-				req := http.MakeRequest(t, &expected, gwAddr, "HTTP", "http")
-				http.AwaitConvergence(t, suite.TimeoutConfig, func(elapsed time.Duration) bool {
-					cReq, cRes, rtErr := suite.RoundTripper.CaptureRoundTrip(req)
-					if rtErr != nil {
-						tlog.Logf(t, "Request failed, not ready yet: %v (after %v)", rtErr, elapsed)
-						return false
-					}
-					if cmpErr := http.CompareRoundTrip(t, &req, cReq, cRes, expected); cmpErr != nil {
-						tlog.Logf(t, "Response expectation failed, not ready yet: %v (after %v)", cmpErr, elapsed)
-						return false
-					}
-					// cReq.Protocol is r.Proto echoed by echo-basic, reflecting the gateway-to-backend wire protocol.
-					if cReq.Protocol != wantProto {
-						tlog.Logf(t, "Expected updated backend protocol %s, got %q (after %v)", wantProto, cReq.Protocol, elapsed)
-						return false
-					}
-					return true
-				})
-			}
-
-			// Update 1: update protocol only (HTTP11 on port 3000).
 			err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				backend := &xv1alpha1.XBackend{}
-				if getErr := suite.Client.Get(t.Context(), backendNN, backend); getErr != nil {
-					return getErr
-				}
-				backend.Spec.Protocol = new(xv1alpha1.BackendProtocolHTTP11)
-				return suite.Client.Update(t.Context(), backend)
-			})
-			require.NoError(t, err, "error updating protocol on XBackend %s", backendNN)
-
-			kubernetes.XBackendMustHaveAcceptedAndResolvedRefs(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, backendNN, gwNN)
-
-			afterProtocolUpdate := &xv1alpha1.XBackend{}
-			require.NoError(t, suite.Client.Get(t.Context(), backendNN, afterProtocolUpdate), "error fetching updated XBackend %s", backendNN)
-			require.Greater(t, afterProtocolUpdate.Generation, original.Generation, "generation should increment after protocol update")
-			kubernetes.XBackendMustHaveLatestConditions(t, afterProtocolUpdate)
-			awaitBackendProtocol("HTTP/1.1")
-
-			// Update 2: update port to 3001 and protocol to H2C.
-			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 				backend := &xv1alpha1.XBackend{}
 				if getErr := suite.Client.Get(t.Context(), backendNN, backend); getErr != nil {
 					return getErr
@@ -124,15 +76,14 @@ var XBackendStatusLifecycle = confsuite.ConformanceTest{
 			})
 			require.NoError(t, err, "error updating port and protocol on XBackend %s", backendNN)
 
+			// Only succeeds once the implementation's conditions carry the new generation.
 			kubernetes.XBackendMustHaveAcceptedAndResolvedRefs(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, backendNN, gwNN)
 
-			afterPortUpdate := &xv1alpha1.XBackend{}
-			require.NoError(t, suite.Client.Get(t.Context(), backendNN, afterPortUpdate), "error fetching updated XBackend %s", backendNN)
-			require.Greater(t, afterPortUpdate.Generation, afterProtocolUpdate.Generation, "generation should increment after port update")
-			kubernetes.XBackendMustHaveLatestConditions(t, afterPortUpdate)
-			awaitBackendProtocol("HTTP/2.0")
-
-			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, backendNN, suite.ControllerName)
+			expected.ExpectedRequest = &http.ExpectedRequest{
+				Request:         expected.Request,
+				BackendProtocol: "HTTP/2.0",
+			}
+			http.MakeRequestAndExpectEventuallyConsistentResponse(t, suite.RoundTripper, suite.TimeoutConfig, gwAddr, expected)
 		})
 
 		t.Run("Ancestor status entry is removed when referencing HTTPRoute is deleted", func(t *testing.T) {

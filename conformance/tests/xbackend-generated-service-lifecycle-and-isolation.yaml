@@ -31,39 +31,6 @@ spec:
             requests:
               cpu: 10m
 ---
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: xbackend-iso-wrong
-  namespace: gateway-conformance-infra
-  labels:
-    app: xbackend-iso-wrong
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: xbackend-iso-wrong
-  template:
-    metadata:
-      labels:
-        app: xbackend-iso-wrong
-    spec:
-      containers:
-        - name: xbackend-iso-wrong
-          image: registry.k8s.io/gateway-api/conformance/echo-basic:v0.3.0
-          env:
-            - name: POD_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-          resources:
-            requests:
-              cpu: 10m
----
 apiVersion: v1
 kind: Service
 metadata:

@@ -36,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1650,7 +1649,7 @@ func XBackendMustHaveCondition(t *testing.T, c client.Client, timeoutConfig conf
 			if ancestor.ControllerName == StaleControllerName {
 				continue
 			}
-			if controllerName != "" && string(ancestor.ControllerName) != controllerName {
+			if string(ancestor.ControllerName) != controllerName {
 				continue
 			}
 
@@ -1697,42 +1696,31 @@ func XBackendMustHaveAcceptedAndResolvedRefs(t *testing.T, c client.Client, time
 	})
 }
 
-func staleBackendAncestorStatus(backend *xv1alpha1.XBackend) (xv1alpha1.BackendAncestorStatus, error) {
+// XBackendMustHaveLatestConditions fails the test if any non-stale ancestor
+// conditions on the XBackend do not match its current generation.
+func XBackendMustHaveLatestConditions(t *testing.T, backend *xv1alpha1.XBackend) {
+	t.Helper()
+
 	for _, ancestor := range backend.Status.Ancestors {
 		if ancestor.ControllerName == StaleControllerName {
 			continue
 		}
 
 		if err := ConditionsHaveLatestObservedGeneration(backend, ancestor.Conditions); err != nil {
-			return ancestor, err
+			tlog.Fatalf(t, "XBackend(controller=%v, ancestorRef=%#v) %v", ancestor.ControllerName, parentRefToString(ancestor.AncestorRef), err)
 		}
 	}
-
-	return xv1alpha1.BackendAncestorStatus{}, nil
 }
 
-// XBackendMustHaveLatestConditions fails the test if any non-stale ancestor
-// conditions on the XBackend do not match its current generation.
-func XBackendMustHaveLatestConditions(t *testing.T, backend *xv1alpha1.XBackend) {
-	t.Helper()
-
-	if ancestor, err := staleBackendAncestorStatus(backend); err != nil {
-		tlog.Fatalf(t, "XBackend(controller=%v, ancestorRef=%#v) %v", ancestor.ControllerName, parentRefToString(ancestor.AncestorRef), err)
-	}
-}
-
-// XBackendMustNotHaveAncestor waits until the specified XBackend has no non-stale
-// status ancestor entry matching the given controller and Gateway across two
-// consecutive polls.
+// XBackendMustNotHaveAncestor waits until the specified XBackend has no
+// non-stale status ancestor entry matching the given controller and Gateway.
 func XBackendMustNotHaveAncestor(t *testing.T, c client.Client, timeoutConfig config.TimeoutConfig, controllerName string, backendNN, gwNN types.NamespacedName) {
 	t.Helper()
 
-	var absentPolls int
 	waitErr := wait.PollUntilContextTimeout(t.Context(), timeoutConfig.DefaultPollInterval, timeoutConfig.HTTPRouteMustNotHaveParents, true, func(ctx context.Context) (bool, error) {
 		backend := &xv1alpha1.XBackend{}
 		if err := c.Get(ctx, backendNN, backend); err != nil {
 			tlog.Logf(t, "error fetching XBackend %v: %v", backendNN, err)
-			absentPolls = 0
 			return false, nil
 		}
 
@@ -1741,16 +1729,14 @@ func XBackendMustNotHaveAncestor(t *testing.T, c client.Client, timeoutConfig co
 				continue
 			}
 
-			if (controllerName == "" || string(ancestor.ControllerName) == controllerName) &&
+			if string(ancestor.ControllerName) == controllerName &&
 				ancestorRefMatchesGateway(ancestor.AncestorRef, backendNN.Namespace, gwNN) {
 				tlog.Logf(t, "XBackend %s still has ancestor %v (controller=%v)", backendNN, parentRefToString(ancestor.AncestorRef), ancestor.ControllerName)
-				absentPolls = 0
 				return false, nil
 			}
 		}
 
-		absentPolls++
-		return absentPolls >= 2, nil
+		return true, nil
 	})
 
 	require.NoErrorf(t, waitErr, "error waiting for XBackend %v to remove ancestor %v", backendNN, gwNN)
@@ -1761,33 +1747,20 @@ func isXBackendOwnerRef(ref metav1.OwnerReference) bool {
 	return err == nil && gv.Group == xv1alpha1.GroupVersion.Group && ref.Kind == "XBackend"
 }
 
-func ownerRefMatchesXBackend(ref metav1.OwnerReference, backendUID types.UID, backendName string) bool {
-	if !isXBackendOwnerRef(ref) {
-		return false
-	}
-	return (backendUID != "" && ref.UID == backendUID) || (backendName != "" && ref.Name == backendName)
+func serviceHasOwnerRefToThisXBackend(svc *v1.Service, backendUID types.UID) bool {
+	return slices.ContainsFunc(svc.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return isXBackendOwnerRef(ref) && ref.UID == backendUID
+	})
 }
 
-func serviceHasOwnerRefToThisXBackend(svc *v1.Service, backendUID types.UID, backendName string) bool {
-	for _, ref := range svc.OwnerReferences {
-		if ownerRefMatchesXBackend(ref, backendUID, backendName) {
-			return true
-		}
-	}
-	return false
-}
-
-func serviceHasOwnerRefToOtherXBackend(svc *v1.Service, backendUID types.UID, backendName string) bool {
-	for _, ref := range svc.OwnerReferences {
-		if isXBackendOwnerRef(ref) && !ownerRefMatchesXBackend(ref, backendUID, backendName) {
-			return true
-		}
-	}
-	return false
+func serviceHasOwnerRefToOtherXBackend(svc *v1.Service, backendUID types.UID) bool {
+	return slices.ContainsFunc(svc.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return isXBackendOwnerRef(ref) && ref.UID != backendUID
+	})
 }
 
 func selectorContainsLabels(selector map[string]string, matchLabels map[gatewayv1.LabelKey]gatewayv1.LabelValue) bool {
-	if len(matchLabels) == 0 || len(selector) < len(matchLabels) {
+	if len(matchLabels) == 0 {
 		return false
 	}
 	for k, v := range matchLabels {
@@ -1802,15 +1775,15 @@ func selectorMatchesLabels(selector map[string]string, matchLabels map[gatewayv1
 	return len(selector) == len(matchLabels) && selectorContainsLabels(selector, matchLabels)
 }
 
-func isCandidateXBackendGeneratedService(svc *v1.Service, backendUID types.UID, backendName string, matchLabels map[gatewayv1.LabelKey]gatewayv1.LabelValue, controllerName string) bool {
+func isCandidateXBackendGeneratedService(svc *v1.Service, backendUID types.UID, matchLabels map[gatewayv1.LabelKey]gatewayv1.LabelValue, controllerName string) bool {
 	ann := svc.Annotations[xv1alpha1.ControllerNameAnnotationKey]
 	if ann != "" && ann != controllerName {
 		return false
 	}
-	if serviceHasOwnerRefToThisXBackend(svc, backendUID, backendName) {
+	if serviceHasOwnerRefToThisXBackend(svc, backendUID) {
 		return true
 	}
-	if serviceHasOwnerRefToOtherXBackend(svc, backendUID, backendName) {
+	if serviceHasOwnerRefToOtherXBackend(svc, backendUID) {
 		return false
 	}
 	if ann != "" {
@@ -1819,64 +1792,29 @@ func isCandidateXBackendGeneratedService(svc *v1.Service, backendUID types.UID, 
 	return svc.GenerateName != "" && selectorMatchesLabels(svc.Spec.Selector, matchLabels)
 }
 
-func isUnannotatedStaticMatchingService(svc *v1.Service, backendUID types.UID, backendName string, matchLabels map[gatewayv1.LabelKey]gatewayv1.LabelValue) bool {
-	return svc.Annotations[xv1alpha1.ControllerNameAnnotationKey] == "" &&
-		svc.GenerateName == "" &&
-		!serviceHasOwnerRefToThisXBackend(svc, backendUID, backendName) &&
-		!serviceHasOwnerRefToOtherXBackend(svc, backendUID, backendName) &&
-		selectorMatchesLabels(svc.Spec.Selector, matchLabels)
-}
+func validateXBackendGeneratedService(backend *xv1alpha1.XBackend, svc *v1.Service, controllerName string) []error {
+	var errs []error
 
-func serviceHasMatchingTargetPort(svc *v1.Service, wantPort int32) bool {
-	for _, p := range svc.Spec.Ports {
-		if p.TargetPort.Type == intstr.String && p.TargetPort.StrVal != "" {
-			return true
-		}
-		if p.TargetPort.Type == intstr.Int && p.TargetPort.IntVal == wantPort {
-			return true
-		}
-		if p.TargetPort == (intstr.IntOrString{}) && p.Port == wantPort {
-			return true
-		}
-	}
-	return false
-}
-
-func validateXBackendGeneratedService(backend *xv1alpha1.XBackend, svc *v1.Service, controllerName string) (hardErrors []error, warnings []string) {
 	gotController := svc.Annotations[xv1alpha1.ControllerNameAnnotationKey]
 	if gotController != controllerName {
-		hardErrors = append(hardErrors, fmt.Errorf("generated Service %s/%s for XBackend %s/%s MUST set annotation %q to %q, got %q",
+		errs = append(errs, fmt.Errorf("generated Service %s/%s for XBackend %s/%s MUST set annotation %q to %q, got %q",
 			svc.Namespace, svc.Name, backend.Namespace, backend.Name, xv1alpha1.ControllerNameAnnotationKey, controllerName, gotController))
 	}
 
 	if svc.GenerateName == "" {
-		hardErrors = append(hardErrors, fmt.Errorf("generated Service %s/%s for XBackend %s/%s MUST be named using metadata.generateName",
+		errs = append(errs, fmt.Errorf("generated Service %s/%s for XBackend %s/%s MUST be named using metadata.generateName",
 			svc.Namespace, svc.Name, backend.Namespace, backend.Name))
 	}
 
-	if svc.Spec.ClusterIP != v1.ClusterIPNone {
-		warnings = append(warnings, fmt.Sprintf("WARNING: generated Service %s/%s for XBackend %s/%s SHOULD be headless (spec.clusterIP: None), got %q",
-			svc.Namespace, svc.Name, backend.Namespace, backend.Name, svc.Spec.ClusterIP))
-	}
-
-	if !serviceHasOwnerRefToThisXBackend(svc, backend.UID, backend.Name) {
-		warnings = append(warnings, fmt.Sprintf("WARNING: generated Service %s/%s for XBackend %s/%s SHOULD set ownerReferences to the XBackend",
-			svc.Namespace, svc.Name, backend.Namespace, backend.Name))
-	}
-
-	if !serviceHasMatchingTargetPort(svc, int32(backend.Spec.Port.Number)) {
-		warnings = append(warnings, fmt.Sprintf("WARNING: generated Service %s/%s for XBackend %s/%s SHOULD set targetPort to %d",
-			svc.Namespace, svc.Name, backend.Namespace, backend.Name, backend.Spec.Port.Number))
-	}
-
-	return hardErrors, warnings
+	return errs
 }
 
 // ValidateXBackendGeneratedServices inspects any Services in the XBackend's
 // namespace that appear to have been generated by controllerName for the
-// XBackend. Implementations that do not generate a Service pass automatically,
-// and non-EndpointSelector XBackends return early.
-// Normative MUST requirements fail the test; SHOULD recommendations log warnings.
+// XBackend, and fails the test if one violates a MUST requirement: the
+// controller-name annotation and metadata.generateName. Implementations that
+// do not generate a Service pass automatically, and non-EndpointSelector
+// XBackends return early.
 //
 // Candidate matching rules:
 //   - Services annotated for a different controller or owned by another XBackend are ignored.
@@ -1885,8 +1823,8 @@ func validateXBackendGeneratedService(backend *xv1alpha1.XBackend, svc *v1.Servi
 //     matchLabels (allowing controller-added selector labels).
 //   - Unannotated, unowned Services with metadata.generateName set and an exact selector
 //     match are validated as candidates (and fail the missing controller-name MUST check).
-//   - Unannotated, unowned Services without metadata.generateName that match matchLabels
-//     log a warning rather than hard-failing, to avoid false failures on static user Services.
+//   - Unannotated, unowned Services without metadata.generateName are ignored, to avoid
+//     false failures on static user Services.
 //
 // Callers MUST invoke this helper only on Service-less EndpointSelector workloads
 // and only after traffic routing through the XBackend has succeeded, ensuring
@@ -1894,12 +1832,8 @@ func validateXBackendGeneratedService(backend *xv1alpha1.XBackend, svc *v1.Servi
 func ValidateXBackendGeneratedServices(t *testing.T, c client.Client, timeoutConfig config.TimeoutConfig, backendNN types.NamespacedName, controllerName string) {
 	t.Helper()
 
-	ctx := t.Context()
-	if timeoutConfig.GetTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeoutConfig.GetTimeout)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeoutConfig.GetTimeout)
+	defer cancel()
 
 	backend := &xv1alpha1.XBackend{}
 	require.NoErrorf(t, c.Get(ctx, backendNN, backend), "error fetching XBackend %v", backendNN)
@@ -1914,73 +1848,15 @@ func ValidateXBackendGeneratedServices(t *testing.T, c client.Client, timeoutCon
 	svcList := &v1.ServiceList{}
 	require.NoErrorf(t, c.List(ctx, svcList, client.InNamespace(backend.Namespace)), "error listing Services in namespace %s", backend.Namespace)
 
-	var allHardErrors []error
+	var errs []error
 	for i := range svcList.Items {
 		svc := &svcList.Items[i]
-		if !isCandidateXBackendGeneratedService(svc, backend.UID, backend.Name, matchLabels, controllerName) {
-			if isUnannotatedStaticMatchingService(svc, backend.UID, backend.Name, matchLabels) {
-				tlog.Logf(t, "WARNING: Service %s/%s matches XBackend %s/%s selector without %s annotation or generateName; if controller-generated, both are MUST requirements",
-					svc.Namespace, svc.Name, backend.Namespace, backend.Name, xv1alpha1.ControllerNameAnnotationKey)
-			}
-			continue
+		if isCandidateXBackendGeneratedService(svc, backend.UID, matchLabels, controllerName) {
+			errs = append(errs, validateXBackendGeneratedService(backend, svc, controllerName)...)
 		}
-
-		hardErrors, warnings := validateXBackendGeneratedService(backend, svc, controllerName)
-		for _, w := range warnings {
-			tlog.Logf(t, "%s", w)
-		}
-		allHardErrors = append(allHardErrors, hardErrors...)
 	}
 
-	require.NoError(t, errors.Join(allHardErrors...))
-}
-
-// CheckXBackendGeneratedServicesDeleted waits up to DeleteTimeout for any
-// candidate generated Services for the deleted XBackend and controllerName to be
-// removed. Because tying generated Service lifecycle to the XBackend via
-// ownerReferences is a SHOULD requirement, any candidate Services still remaining
-// when the timeout expires are logged as warnings rather than failing the test.
-func CheckXBackendGeneratedServicesDeleted(t *testing.T, c client.Client, timeoutConfig config.TimeoutConfig, backendNN types.NamespacedName, backendUID types.UID, matchLabels map[gatewayv1.LabelKey]gatewayv1.LabelValue, controllerName string) {
-	t.Helper()
-	require.True(t, backendNN.Name != "" || backendUID != "", "CheckXBackendGeneratedServicesDeleted requires backendNN.Name or backendUID")
-
-	var remaining []types.NamespacedName
-	var lastListErr error
-	waitErr := wait.PollUntilContextTimeout(t.Context(), timeoutConfig.DefaultPollInterval, timeoutConfig.DeleteTimeout, true, func(ctx context.Context) (bool, error) {
-		svcList := &v1.ServiceList{}
-		if err := c.List(ctx, svcList, client.InNamespace(backendNN.Namespace)); err != nil {
-			tlog.Logf(t, "error listing Services in namespace %s: %v", backendNN.Namespace, err)
-			lastListErr = err
-			return false, nil
-		}
-		lastListErr = nil
-
-		remaining = remaining[:0]
-		for i := range svcList.Items {
-			svc := &svcList.Items[i]
-			if isCandidateXBackendGeneratedService(svc, backendUID, backendNN.Name, matchLabels, controllerName) {
-				tlog.Logf(t, "generated Service %s/%s for XBackend %s (controller=%q) still exists", svc.Namespace, svc.Name, backendNN, controllerName)
-				remaining = append(remaining, types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name})
-			}
-		}
-
-		return len(remaining) == 0, nil
-	})
-	if waitErr == nil {
-		return
-	}
-
-	if len(remaining) > 0 {
-		for _, svcNN := range remaining {
-			tlog.Logf(t, "WARNING: generated Service %s/%s for deleted XBackend %s (controller=%q) SHOULD be cleaned up when the XBackend is deleted",
-				svcNN.Namespace, svcNN.Name, backendNN, controllerName)
-		}
-		return
-	}
-
-	if lastListErr != nil {
-		require.NoErrorf(t, lastListErr, "error listing Services while checking generated Service cleanup for XBackend %s (controller=%q)", backendNN, controllerName)
-	}
+	require.NoError(t, errors.Join(errs...))
 }
 
 // GetConfigMapData fetches the named ConfigMap

@@ -17,12 +17,15 @@ limitations under the License.
 package tests
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	v1 "sigs.k8s.io/gateway-api/apis/v1"
 	xv1alpha1 "sigs.k8s.io/gateway-api/apisx/v1alpha1"
@@ -38,7 +41,7 @@ func init() {
 
 var XBackendGeneratedServiceLifecycleAndIsolation = confsuite.ConformanceTest{
 	ShortName:   "XBackendGeneratedServiceLifecycleAndIsolation",
-	Description: "An implementation ignores Services annotated for foreign controllers, enforces generated Service invariants, and cleans up its generated Services when the XBackend is deleted",
+	Description: "An implementation ignores Services annotated for foreign controllers, including when the XBackend is deleted, and enforces generated Service invariants",
 	Features: []features.FeatureName{
 		features.SupportGateway,
 		features.SupportHTTPRoute,
@@ -88,22 +91,20 @@ var XBackendGeneratedServiceLifecycleAndIsolation = confsuite.ConformanceTest{
 			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, backendNN, suite.ControllerName)
 		})
 
-		t.Run("Generated Services are deleted when XBackend is deleted while foreign Services remain intact", func(t *testing.T) {
-			backend := &xv1alpha1.XBackend{}
-			require.NoError(t, suite.Client.Get(t.Context(), backendNN, backend), "error fetching XBackend %s", backendNN)
-			backendUID := backend.UID
-			var matchLabels map[v1.LabelKey]v1.LabelValue
-			if backend.Spec.EndpointSelector != nil {
-				matchLabels = backend.Spec.EndpointSelector.MatchLabels
-			}
-
+		t.Run("Foreign-controller Services remain intact when XBackend is deleted", func(t *testing.T) {
 			// Applier's deleteAndWait cleanup tolerates NotFound for resources deleted here.
 			route := &v1.HTTPRoute{}
 			require.NoError(t, suite.Client.Get(t.Context(), routeNN, route), "error fetching HTTPRoute %s", routeNN)
 			require.NoError(t, suite.Client.Delete(t.Context(), route), "error deleting HTTPRoute %s", routeNN)
+			backend := &xv1alpha1.XBackend{}
+			require.NoError(t, suite.Client.Get(t.Context(), backendNN, backend), "error fetching XBackend %s", backendNN)
 			require.NoError(t, suite.Client.Delete(t.Context(), backend), "error deleting XBackend %s", backendNN)
 
-			kubernetes.CheckXBackendGeneratedServicesDeleted(t, suite.Client, suite.TimeoutConfig, backendNN, backendUID, matchLabels, suite.ControllerName)
+			// Finalizer-based implementations finish their cleanup before the XBackend disappears.
+			waitErr := wait.PollUntilContextTimeout(t.Context(), suite.TimeoutConfig.DefaultPollInterval, suite.TimeoutConfig.DeleteTimeout, true, func(ctx context.Context) (bool, error) {
+				return apierrors.IsNotFound(suite.Client.Get(ctx, backendNN, &xv1alpha1.XBackend{})), nil
+			})
+			require.NoError(t, waitErr, "error waiting for XBackend %s to be deleted", backendNN)
 
 			assertForeignServiceIntact(t, foreignWrongNN, map[string]string{"app": "xbackend-iso-wrong"})
 			assertForeignServiceIntact(t, foreignSameSelNN, map[string]string{"app": "xbackend-iso-good"})

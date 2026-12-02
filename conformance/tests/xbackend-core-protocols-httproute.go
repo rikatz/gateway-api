@@ -18,14 +18,12 @@ package tests
 
 import (
 	"testing"
-	"time"
 
 	"k8s.io/apimachinery/pkg/types"
 
 	"sigs.k8s.io/gateway-api/conformance/utils/http"
 	"sigs.k8s.io/gateway-api/conformance/utils/kubernetes"
 	confsuite "sigs.k8s.io/gateway-api/conformance/utils/suite"
-	"sigs.k8s.io/gateway-api/conformance/utils/tlog"
 	"sigs.k8s.io/gateway-api/pkg/features"
 )
 
@@ -50,29 +48,24 @@ var XBackendCoreProtocolsHTTPRoute = confsuite.ConformanceTest{
 		testCases := []struct {
 			name            string
 			backendName     string
-			path            string
 			wantBackendProt string
 		}{
 			{
 				name:        "protocol omitted defaults to HTTP",
 				backendName: "xbackend-proto-default",
-				path:        "/xbackend-proto-default",
 			},
 			{
 				name:        "protocol HTTP",
 				backendName: "xbackend-proto-http",
-				path:        "/xbackend-proto-http",
 			},
 			{
 				name:            "protocol HTTP11 reaches backend over HTTP/1.1",
 				backendName:     "xbackend-proto-http11",
-				path:            "/xbackend-proto-http11",
 				wantBackendProt: "HTTP/1.1",
 			},
 			{
 				name:            "protocol H2C reaches backend over HTTP/2.0",
 				backendName:     "xbackend-proto-h2c",
-				path:            "/xbackend-proto-h2c",
 				wantBackendProt: "HTTP/2.0",
 			},
 		}
@@ -89,37 +82,17 @@ var XBackendCoreProtocolsHTTPRoute = confsuite.ConformanceTest{
 
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
-				expected := http.ExpectedResponse{
-					Request:   http.Request{Path: tc.path},
+				path := "/" + tc.backendName
+				http.MakeRequestAndExpectEventuallyConsistentResponse(t, suite.RoundTripper, suite.TimeoutConfig, gwAddr, http.ExpectedResponse{
+					Request: http.Request{Path: path},
+					ExpectedRequest: &http.ExpectedRequest{
+						Path:            path,
+						BackendProtocol: tc.wantBackendProt,
+					},
 					Response:  http.Response{StatusCodes: []int{200}},
 					Backend:   "xbackend-core-proto-echo",
 					Namespace: ns,
-				}
-				if tc.wantBackendProt == "" {
-					http.MakeRequestAndExpectEventuallyConsistentResponse(t, suite.RoundTripper, suite.TimeoutConfig, gwAddr, expected)
-				} else {
-					req := http.MakeRequest(t, &expected, gwAddr, "HTTP", "http")
-					http.AwaitConvergence(t, suite.TimeoutConfig, func(elapsed time.Duration) bool {
-						cReq, cRes, err := suite.RoundTripper.CaptureRoundTrip(req)
-						if err != nil {
-							tlog.Logf(t, "Request failed, not ready yet: %v (after %v)", err, elapsed)
-							return false
-						}
-						if err := http.CompareRoundTrip(t, &req, cReq, cRes, expected); err != nil {
-							tlog.Logf(t, "Response expectation failed, not ready yet: %v (after %v)", err, elapsed)
-							return false
-						}
-						// cReq.Protocol is r.Proto echoed by echo-basic, reflecting the gateway-to-backend wire protocol.
-						if cReq.Protocol != tc.wantBackendProt {
-							tlog.Logf(t, "Expected backend request protocol %q, got %q (after %v)", tc.wantBackendProt, cReq.Protocol, elapsed)
-							return false
-						}
-						return true
-					})
-				}
-
-				backendNN := types.NamespacedName{Name: tc.backendName, Namespace: ns}
-				kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, backendNN, suite.ControllerName)
+				})
 			})
 		}
 	},

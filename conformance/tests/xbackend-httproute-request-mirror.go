@@ -81,10 +81,5 @@ var XBackendHTTPRouteRequestMirror = confsuite.ConformanceTest{
 			defer waitForMirroredRequests()
 			http.MakeRequestAndExpectEventuallyConsistentResponse(t, suite.RoundTripper, suite.TimeoutConfig, gwAddr, tc)
 		})
-
-		t.Run("Generated Service invariants hold", func(t *testing.T) {
-			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, primaryBackendNN, suite.ControllerName)
-			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, mirrorBackendNN, suite.ControllerName)
-		})
 	},
 }

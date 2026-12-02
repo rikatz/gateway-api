@@ -19,7 +19,6 @@ package tests
 import (
 	"testing"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	pb "sigs.k8s.io/gateway-api-conformance-images/echo-basic/grpcechoserver"
@@ -53,27 +52,7 @@ var XBackendProtocolGRPC = confsuite.ConformanceTest{
 		kubernetes.NamespacesMustBeReady(t, suite.Client, suite.TimeoutConfig, []string{ns})
 
 		gwAddr := kubernetes.GatewayAndRoutesMustBeAccepted(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, kubernetes.NewGatewayRef(gwNN), &v1.GRPCRoute{}, true, routeNN)
-		kubernetes.RouteMustHaveParents(t, suite.Client, suite.TimeoutConfig, routeNN, []v1.RouteParentStatus{{
-			ParentRef: v1.ParentReference{
-				Group:     new(v1.Group(v1.GroupVersion.Group)),
-				Kind:      new(v1.Kind("Gateway")),
-				Name:      v1.ObjectName(gwNN.Name),
-				Namespace: new(v1.Namespace(ns)),
-			},
-			ControllerName: v1.GatewayController(suite.ControllerName),
-			Conditions: []metav1.Condition{
-				{
-					Type:   string(v1.RouteConditionAccepted),
-					Status: metav1.ConditionTrue,
-					Reason: string(v1.RouteReasonAccepted),
-				},
-				{
-					Type:   string(v1.RouteConditionResolvedRefs),
-					Status: metav1.ConditionTrue,
-					Reason: string(v1.RouteReasonResolvedRefs),
-				},
-			},
-		}}, false, &v1.GRPCRoute{})
+		xbackendGRPCRouteMustHaveAcceptedAndResolvedRefs(t, suite, routeNN, gwNN)
 		kubernetes.XBackendMustHaveAcceptedAndResolvedRefs(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, backendNN, gwNN)
 
 		t.Run("gRPC Echo reaches EndpointSelector XBackend with protocol GRPC", func(t *testing.T) {
@@ -85,10 +64,6 @@ var XBackendProtocolGRPC = confsuite.ConformanceTest{
 				Backend:   "xbackend-proto-grpc-echo",
 				Namespace: ns,
 			})
-		})
-
-		t.Run("Generated Service invariants hold", func(t *testing.T) {
-			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, backendNN, suite.ControllerName)
 		})
 	},
 }

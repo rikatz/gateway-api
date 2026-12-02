@@ -75,9 +75,5 @@ var XBackendEndpointSelectorTLSRoute = confsuite.ConformanceTest{
 				Hostname:     serverStr,
 			})
 		})
-
-		t.Run("Generated Service invariants hold", func(t *testing.T) {
-			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, backendNN, suite.ControllerName)
-		})
 	},
 }

@@ -111,11 +111,5 @@ var XBackendHTTPRouteWeight = confsuite.ConformanceTest{
 				"xbackend-weight-v1":                0.5,
 			})
 		})
-
-		t.Run("Generated Service invariants hold", func(t *testing.T) {
-			for _, backendNN := range []types.NamespacedName{backendV1NN, backendV2NN, backendV3NN} {
-				kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, backendNN, suite.ControllerName)
-			}
-		})
 	},
 }

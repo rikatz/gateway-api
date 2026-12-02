@@ -19,10 +19,8 @@ package tests
 import (
 	"testing"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	v1 "sigs.k8s.io/gateway-api/apis/v1"
 	"sigs.k8s.io/gateway-api/conformance/utils/http"
 	"sigs.k8s.io/gateway-api/conformance/utils/kubernetes"
 	confsuite "sigs.k8s.io/gateway-api/conformance/utils/suite"
@@ -51,20 +49,12 @@ var XBackendInvalidNonexistentBackendRef = confsuite.ConformanceTest{
 		gwAddr := kubernetes.GatewayAndHTTPRoutesMustBeAccepted(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, kubernetes.NewGatewayRef(gwNN), routeNN)
 
 		t.Run("HTTPRoute with nonexistent XBackend has ResolvedRefs=False with reason BackendNotFound", func(t *testing.T) {
-			resolvedRefsCond := metav1.Condition{
-				Type:   string(v1.RouteConditionResolvedRefs),
-				Status: metav1.ConditionFalse,
-				Reason: string(v1.RouteReasonBackendNotFound),
-			}
-			kubernetes.HTTPRouteMustHaveCondition(t, suite.Client, suite.TimeoutConfig, routeNN, gwNN, resolvedRefsCond)
+			kubernetes.HTTPRouteMustHaveResolvedRefsMustHaveBackendsNotFound(t, suite.Client, suite.TimeoutConfig, routeNN, gwNN)
 		})
 
 		t.Run("HTTP request to nonexistent XBackend receives 500", func(t *testing.T) {
 			http.MakeRequestAndExpectEventuallyConsistentResponse(t, suite.RoundTripper, suite.TimeoutConfig, gwAddr, http.ExpectedResponse{
-				Request: http.Request{
-					Method: "GET",
-					Path:   "/xbackend-nonexistent",
-				},
+				Request:  http.Request{Path: "/xbackend-nonexistent"},
 				Response: http.Response{StatusCode: 500},
 			})
 		})

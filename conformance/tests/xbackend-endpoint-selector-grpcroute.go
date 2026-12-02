@@ -53,27 +53,7 @@ var XBackendEndpointSelectorGRPCRoute = confsuite.ConformanceTest{
 		kubernetes.NamespacesMustBeReady(t, suite.Client, suite.TimeoutConfig, []string{ns})
 
 		gwAddr := kubernetes.GatewayAndRoutesMustBeAccepted(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, kubernetes.NewGatewayRef(gwNN), &v1.GRPCRoute{}, true, routeNN)
-		kubernetes.RouteMustHaveParents(t, suite.Client, suite.TimeoutConfig, routeNN, []v1.RouteParentStatus{{
-			ParentRef: v1.ParentReference{
-				Group:     new(v1.Group(v1.GroupVersion.Group)),
-				Kind:      new(v1.Kind("Gateway")),
-				Name:      v1.ObjectName(gwNN.Name),
-				Namespace: new(v1.Namespace(ns)),
-			},
-			ControllerName: v1.GatewayController(suite.ControllerName),
-			Conditions: []metav1.Condition{
-				{
-					Type:   string(v1.RouteConditionAccepted),
-					Status: metav1.ConditionTrue,
-					Reason: string(v1.RouteReasonAccepted),
-				},
-				{
-					Type:   string(v1.RouteConditionResolvedRefs),
-					Status: metav1.ConditionTrue,
-					Reason: string(v1.RouteReasonResolvedRefs),
-				},
-			},
-		}}, false, &v1.GRPCRoute{})
+		xbackendGRPCRouteMustHaveAcceptedAndResolvedRefs(t, suite, routeNN, gwNN)
 
 		kubernetes.XBackendMustHaveAcceptedAndResolvedRefs(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, defaultBackendNN, gwNN)
 		kubernetes.XBackendMustHaveAcceptedAndResolvedRefs(t, suite.Client, suite.TimeoutConfig, suite.ControllerName, h2cBackendNN, gwNN)
@@ -88,7 +68,6 @@ var XBackendEndpointSelectorGRPCRoute = confsuite.ConformanceTest{
 				Backend:   "xbackend-grpc-default-echo",
 				Namespace: ns,
 			})
-			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, defaultBackendNN, suite.ControllerName)
 		})
 
 		t.Run("gRPC EchoTwo reaches EndpointSelector XBackend with protocol H2C", func(t *testing.T) {
@@ -100,7 +79,32 @@ var XBackendEndpointSelectorGRPCRoute = confsuite.ConformanceTest{
 				Backend:   "xbackend-grpc-h2c-echo",
 				Namespace: ns,
 			})
-			kubernetes.ValidateXBackendGeneratedServices(t, suite.Client, suite.TimeoutConfig, h2cBackendNN, suite.ControllerName)
 		})
 	},
+}
+
+func xbackendGRPCRouteMustHaveAcceptedAndResolvedRefs(t *testing.T, suite *confsuite.ConformanceTestSuite, routeNN, gwNN types.NamespacedName) {
+	t.Helper()
+
+	kubernetes.RouteMustHaveParents(t, suite.Client, suite.TimeoutConfig, routeNN, []v1.RouteParentStatus{{
+		ParentRef: v1.ParentReference{
+			Group:     new(v1.Group(v1.GroupVersion.Group)),
+			Kind:      new(v1.Kind("Gateway")),
+			Name:      v1.ObjectName(gwNN.Name),
+			Namespace: new(v1.Namespace(gwNN.Namespace)),
+		},
+		ControllerName: v1.GatewayController(suite.ControllerName),
+		Conditions: []metav1.Condition{
+			{
+				Type:   string(v1.RouteConditionAccepted),
+				Status: metav1.ConditionTrue,
+				Reason: string(v1.RouteReasonAccepted),
+			},
+			{
+				Type:   string(v1.RouteConditionResolvedRefs),
+				Status: metav1.ConditionTrue,
+				Reason: string(v1.RouteReasonResolvedRefs),
+			},
+		},
+	}}, false, &v1.GRPCRoute{})
 }
